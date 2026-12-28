@@ -1,0 +1,7 @@
+runtime/
+state/
+logs/
+artifacts/
+__pycache__/
+*.apk
+*.keystore

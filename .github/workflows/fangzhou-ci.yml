@@ -1,0 +1,111 @@
+# 方舟 GitHub Actions 草案（2026-12-28，未推送、未建仓库）
+# 用法：Jamie 批准并建仓库后，把本文件移到仓库根 .github/workflows/，
+# 项目脚本/文档入仓（runtime/state/logs 不入仓，引擎按官方来源下载校验）。
+# 合规：只作 APK 测试 CI，不用作通用算力/挖矿/常驻服务。
+name: fangzhou-ci
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "fangzhou=直跑首帧矩阵 / vm-kvm=虚拟机大内存专项"
+        type: choice
+        options: [fangzhou, vm-kvm]
+        default: fangzhou
+      memory_mb:
+        description: "vm-kvm guest 内存档 4096/6144/8192/10240"
+        default: "8192"
+
+permissions:
+  contents: read
+
+jobs:
+  fangzhou:
+    if: inputs.mode == 'fangzhou'
+    runs-on: ubuntu-latest   # 公开仓 4vCPU/16GB；私有仓 2vCPU/8GB
+    timeout-minutes: 120     # 单 job 上限 360，主动收紧防挂死烧额度
+    steps:
+      - uses: actions/checkout@v4
+      - name: 系统依赖（bwrap/Xvfb/软件渲染）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap xvfb libegl1 libgles2 mesa-utils
+          # userns：Ubuntu 24.04 默认限制 unprivileged userns，bwrap 需要时放开
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: 恢复转换/引擎缓存（actions/cache 上限约10GB/仓）
+        uses: actions/cache@v4
+        with:
+          path: |
+            state/sim-cache
+            state/turbo-cache
+            runtime/downloads
+          key: fangzhou-cache-${{ hashFiles('bin/**', 'config/**') }}
+          restore-keys: fangzhou-cache-
+      - name: 云上直连适配（无 egress 代理/CA 刷新）
+        run: |
+          unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
+          echo "PETER_EGRESS_REFRESH_FAST=1" >> "$GITHUB_ENV"
+          free -m; nproc
+      - name: KVM/内存实查
+        run: |
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          egrep -c '(vmx|svm)' /proc/cpuinfo || true
+          free -m; df -h .
+      - name: 引擎安装（官方来源下载+哈希校验，见 README/SELECTION）
+        run: ./bin/peter-vm install
+      - name: 线二引擎 android-simulator（官方 release）
+        run: |
+          mkdir -p runtime/linux-apk
+          curl -fsSL -o /tmp/sim.tar.gz https://github.com/yschimke/android-simulator/releases/download/v1.31.0/android-simulator-1.31.0.tar.gz
+          tar -xzf /tmp/sim.tar.gz -C runtime/linux-apk
+          ls runtime/linux-apk
+      - name: doctor 双查
+        run: |
+          ./bin/peter-vm doctor || true
+          ./bin/peter-vm linux-apk doctor || true
+      - name: 自建样本并跑首帧矩阵
+        run: |
+          bash testapp/build.sh
+          python3 bin/apksim-matrix.py --min-avail 800 hello=testapp/build/peter-hello.apk
+      - name: 回传截图与日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fangzhou-evidence
+          path: |
+            artifacts/
+            logs/
+          retention-days: 14
+
+  vm-kvm:
+    if: inputs.mode == 'vm-kvm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: KVM 权限（runner 有 /dev/kvm，需 udev 放行；嵌套虚拟化非官方支持，实测为准）
+        run: |
+          ls -l /dev/kvm || echo "no /dev/kvm: 回退 TCG"
+          sudo chmod 666 /dev/kvm || true
+          egrep -c '(vmx|svm)' /proc/cpuinfo || true
+          free -m
+      - uses: actions/cache@v4
+        with:
+          path: |
+            runtime/downloads
+            state/avd
+          key: fangzhou-vm-cache-${{ hashFiles('config/**') }}
+          restore-keys: fangzhou-vm-cache-
+      - name: 引擎安装（官方来源下载+哈希校验）
+        run: ./bin/peter-vm install
+      - name: 虚拟机大内存专项（8G/10G/ROM，真内存不再靠分层等效）
+        run: ./bin/mem4096-ab-probe.sh "${{ inputs.memory_mb }}"
+      - name: 回传截图与日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fangzhou-vm-evidence
+          path: |
+            artifacts/
+            logs/
+          retention-days: 14
